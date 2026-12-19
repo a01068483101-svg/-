@@ -1,0 +1,61 @@
+name: Nurse ONE Pages
+on:
+  push:
+    branches: [main]
+    paths: ['work/pages/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: nurse-one-production
+  cancel-in-progress: false
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.NURSE_ONE_PRODUCTION == 'enabled')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify production source
+        run: |
+          set -eu
+          cd work/pages
+          for f in live/manager.html live/personal.html live/password.js server/app.mjs server/auth.mjs server/data.mjs assemble.cjs wrangler.toml; do
+            test -s "$f" || { echo "Missing $f"; exit 1; }
+          done
+          python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          config=tomllib.loads(Path('wrangler.toml').read_text())
+          assert config['name']=='nurse-one-test'
+          assert Path(config['pages_build_output_dir']).resolve()==Path('live').resolve()
+          assert any(db.get('binding')=='DB' and db.get('database_id') for db in config['d1_databases'])
+          PY
+      - name: Build and check
+        working-directory: work/pages
+        run: |
+          set -eu
+          npm install --no-save wrangler@4.173.1 esbuild@0.28.2
+          node assemble.cjs
+          test -s live/_worker.js
+          node --input-type=module --check < live/_worker.js
+          test -z "$(find live -type l -o -name '.env*' -o -name '*.sqlite*' -o -name '*.sql' -o -name 'database.json' -o -name '*.zip')"
+      - name: Deploy existing Pages project
+        if: vars.NURSE_ONE_PRODUCTION == 'enabled'
+        working-directory: work/pages
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -eu
+          test -n "$CLOUDFLARE_ACCOUNT_ID"
+          test -n "$CLOUDFLARE_API_TOKEN"
+          npx --no-install wrangler pages deploy ./live --project-name nurse-one-test --branch main --commit-hash "$GITHUB_SHA"
+          for path in manager personal; do
+            curl --fail --retry 3 -sS "https://nurse-one-test.pages.dev/$path" | grep -i 'Nurse ONE' > /dev/null
+          done
